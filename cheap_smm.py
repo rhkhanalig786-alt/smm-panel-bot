@@ -16,7 +16,7 @@ from telebot.types import ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeybo
 logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
 
 # ⚠️ REPLACE THESE WITH YOUR KEYS OR SET IN RENDER ENVIRONMENT VARIABLES!
-BOT_TOKEN = os.environ.get('BOT_TOKEN', '8228287584:AAHliU2PLRHZ-zzOoGcIqIpDhemZUTV2x0U')
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '8228287584:AAHSyA9_8ZnQEwjM4YydE-FjvIYxl_r67fY')
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=10)
 
