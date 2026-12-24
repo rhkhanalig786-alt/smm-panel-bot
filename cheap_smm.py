@@ -1,11 +1,13 @@
 """
 =========================================================================================
 🔥 SMM PANEL BOT - ENTERPRISE V18 ULTIMATE 🔥
-(Upgraded Smart Sync, Cheap Services Hub, Auto-Refunds, @csplogs Feed, Guided Ordering)
+(Smart Sync, Cheap Services Hub, Auto-Refunds, @csplogs Feed, Guided Ordering,
+ Gmail IMAP FamPay Auto-Deposit, Admin Pending Orders Queue with Resetting Temp IDs)
 =========================================================================================
 """
 
-import telebot, requests, sqlite3, logging, time, os, urllib.parse, threading, html, re
+import telebot, requests, sqlite3, logging, time, os, urllib.parse, threading, html, re, imaplib, email
+from email.header import decode_header
 from io import BytesIO
 from flask import Flask
 from telebot.types import ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
@@ -15,8 +17,7 @@ from telebot.types import ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeybo
 # =======================================================================================
 logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
 
-# ⚠️ REPLACE THESE WITH YOUR KEYS OR SET IN RENDER ENVIRONMENT VARIABLES!
-BOT_TOKEN = os.environ.get('BOT_TOKEN', '8228287584:AAHSyA9_8ZnQEwjM4YydE-FjvIYxl_r67fY')
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '8228287584:AAE7xlIjoouv7ra3d3wlQFc5mKoxCS66-GU')
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=10)
 
@@ -36,13 +37,19 @@ SUPPORT_USERNAME = os.environ.get('SUPPORT_USERNAME', "@itzdevrahi")
 PROOF_CHANNEL = os.environ.get('PROOF_CHANNEL', "@csplogs")
 MIN_DEPOSIT = 15.0
 
+# Gmail IMAP config for FamPay auto-deposit
+GMAIL_USER = os.environ.get("GMAIL_USER", "rhkhan.alig786@gmail.com")
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "ftxy muer mkda fxye")
+IMAP_SERVER = os.environ.get("IMAP_SERVER", "imap.gmail.com")
+AUTO_DEPOSIT_POLL_SEC = int(os.environ.get("AUTO_DEPOSIT_POLL_SEC", "45"))
+
 user_states = {}
 db_lock = threading.Lock()
 
 app = Flask(__name__)
 @app.route('/')
 def home():
-    return "🔥 SMM V18 ENTERPRISE ONLINE (SMART SYNC + AUTO REFUND + CSPLOGS) 🔥"
+    return "🔥 SMM V18 ENTERPRISE ONLINE (SMART SYNC + AUTO REFUND + CSPLOGS + PENDING QUEUE) 🔥"
 
 # =======================================================================================
 # 2. DATABASE ENGINE
@@ -79,13 +86,29 @@ def init_database():
             service_id INTEGER, quantity INTEGER, cost REAL, profit REAL DEFAULT 0.0, status TEXT DEFAULT 'pending',
             auto_refill INTEGER DEFAULT 1, last_refill_check TIMESTAMP DEFAULT CURRENT_TIMESTAMP, placed_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )""",
+        """CREATE TABLE IF NOT EXISTS pending_orders (
+            temp_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            first_name TEXT,
+            service_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            provider_service_id INTEGER NOT NULL,
+            platform TEXT NOT NULL,
+            service_name TEXT NOT NULL,
+            link TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            cost REAL NOT NULL,
+            profit REAL NOT NULL,
+            status TEXT DEFAULT 'PENDING',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""",
         """CREATE TABLE IF NOT EXISTS managed_services (
             service_id INTEGER PRIMARY KEY, platform TEXT, category TEXT, name TEXT, provider TEXT DEFAULT 'provider_primary',
             provider_service_id INTEGER, rate REAL, min_qty INTEGER DEFAULT 10, max_qty INTEGER DEFAULT 100000,
             avg_time TEXT DEFAULT 'Instant - 1 Hour', margin REAL DEFAULT 1.50, disabled INTEGER DEFAULT 0,
             is_cheap INTEGER DEFAULT 0
         )""",
-        "CREATE TABLE IF NOT EXISTS transactions (tx_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, status TEXT, date TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS transactions (tx_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, status TEXT, utr TEXT, date TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
         "CREATE TABLE IF NOT EXISTS tickets (ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, message TEXT, status TEXT DEFAULT 'OPEN', reply TEXT)",
         "CREATE TABLE IF NOT EXISTS referrals (referrer_id INTEGER, referred_id INTEGER, reward_claimed INTEGER DEFAULT 1, PRIMARY KEY(referrer_id, referred_id))",
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
@@ -93,19 +116,27 @@ def init_database():
     for table in tables: execute_db(table)
     if not execute_db("SELECT value FROM settings WHERE key='global_margin'", fetch=True):
         execute_db("INSERT INTO settings (key, value) VALUES ('global_margin', '1.50')")
-    
-    # Safely retrofit columns if upgrading from an older DB version
+
     try: execute_db("ALTER TABLE orders ADD COLUMN profit REAL DEFAULT 0.0")
     except: pass
     try: execute_db("ALTER TABLE managed_services ADD COLUMN is_cheap INTEGER DEFAULT 0")
     except: pass
+    try: execute_db("ALTER TABLE transactions ADD COLUMN utr TEXT")
+    except: pass
+
+def reset_temp_order_sequence_if_empty():
+    """Resets SQLite AUTOINCREMENT sequence for pending_orders when no PENDING rows remain."""
+    remaining = execute_db("SELECT COUNT(*) FROM pending_orders WHERE status='PENDING'", fetch=True)
+    if remaining and remaining[0] == 0:
+        execute_db("DELETE FROM pending_orders")
+        execute_db("DELETE FROM sqlite_sequence WHERE name='pending_orders'")
 
 def is_banned(uid):
     u = execute_db("SELECT is_banned FROM users WHERE user_id=?", (uid,), fetch=True)
     return u and u[0] == 1
 
 # =======================================================================================
-# 3. UTILITIES, SMART DETECTOR, HEALTH & PROOF CHANNEL ENGINE
+# 3. UTILITIES, SMART DETECTOR, HEALTH, IMAP & PROOF CHANNEL ENGINE
 # =======================================================================================
 def call_provider_api(provider_name, action, extra=None):
     prov = PROVIDERS.get(provider_name, PROVIDERS["provider_primary"])
@@ -119,10 +150,6 @@ def call_provider_api(provider_name, action, extra=None):
         return None, provider_name
 
 def detect_platform(category_str, name_str):
-    """
-    Strictly checks Category first using word boundaries so Telegram ('tg') 
-    and Instagram ('ig') services never mix up!
-    """
     cat = (category_str or "").lower()
     name = (name_str or "").lower()
 
@@ -137,25 +164,16 @@ def detect_platform(category_str, name_str):
         ("💬 WhatsApp", r'\b(whatsapp|wa)\b'),
     ]
 
-    # Step 1: Check category name strictly first (most accurate)
     for platform, pat in patterns:
         if re.search(pat, cat):
             return platform
-
-    # Step 2: Check service name if category was generic
     for platform, pat in patterns:
         if re.search(pat, name):
             return platform
-
     return "⚡ General Boost"
 
 def clean_service_name(name, max_len=24):
-    """
-    Cleans long messy provider strings so the price on the right of the inline button
-    NEVER gets cut off on mobile screens!
-    """
     if not name: return "Service"
-    # Remove provider brackets/junk to save space
     cleaned = re.sub(r'\[.*?\]|\(.*?\)', '', name)
     for word in ['instagram', 'telegram', 'youtube', 'facebook', 'tiktok', 'twitter', 'services', 'service', '-']:
         cleaned = re.sub(rf'\b{word}\b', '', cleaned, flags=re.IGNORECASE)
@@ -167,9 +185,6 @@ def clean_service_name(name, max_len=24):
     return cleaned
 
 def get_service_health_and_speed(name_str, avg_time_str):
-    """
-    Safe, zero-crash Live Order Speedometer & Service Health Indicator.
-    """
     try:
         n = f"{name_str} {avg_time_str}".lower()
         if any(k in n for k in ['instant', 'fast', '10-60', 'min', 'superfast']):
@@ -182,14 +197,9 @@ def get_service_health_and_speed(name_str, avg_time_str):
         return "🟢", "⚡ [████████░░] 80% (Active)", "🟢 Healthy"
 
 def validate_order_link(platform, link):
-    """
-    Smart Auto-Link Validator & Preview helper.
-    Ensures user doesn't paste a Telegram link for an Instagram service or forget http/https.
-    """
     link = link.strip()
     l_low = link.lower()
 
-    # Allow @username only for Telegram if they type it, otherwise require a link/domain
     if not (l_low.startswith("http://") or l_low.startswith("https://") or "." in l_low or l_low.startswith("@")):
         return False, (
             "❌ <b>Invalid Link Format!</b>\n\n"
@@ -217,7 +227,6 @@ def validate_order_link(platform, link):
             f"✅ <b>Required Link Type:</b> <code>{mismatch}</code>\n"
             f"🔗 <b>Please send the correct {platform} link below (or tap 🔙 Step Back):</b>"
         )
-
     return True, link
 
 def mask_user(uid, first_name):
@@ -227,14 +236,113 @@ def mask_user(uid, first_name):
     return f"{clean_fn} (<code>{masked_id}</code>)"
 
 def send_proof_log(text):
-    """
-    Safely sends live order/deposit activity to @csplogs without ever crashing the bot.
-    """
     if not PROOF_CHANNEL: return
     try:
         bot.send_message(PROOF_CHANNEL, text, parse_mode="HTML", disable_web_page_preview=True)
     except Exception as e:
         logging.warning(f"Could not post to proof channel {PROOF_CHANNEL}: {e}")
+
+def _extract_email_text(msg):
+    parts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            if ctype in ("text/plain", "text/html"):
+                try:
+                    payload = part.get_payload(decode=True)
+                    if payload:
+                        parts.append(payload.decode(errors="ignore"))
+                except: pass
+    else:
+        try:
+            payload = msg.get_payload(decode=True)
+            if payload:
+                parts.append(payload.decode(errors="ignore"))
+        except: pass
+    return "\n".join(parts)
+
+def scan_gmail_for_utr(utr, expected_amt):
+    if not GMAIL_USER or not GMAIL_APP_PASSWORD:
+        return None
+    utr_clean = re.sub(r"[^A-Za-z0-9]", "", utr).upper()
+    if len(utr_clean) < 6:
+        return None
+    app_pass = GMAIL_APP_PASSWORD.replace(" ", "")
+    try:
+        mail = imaplib.IMAP4_SSL(IMAP_SERVER, 993)
+        mail.login(GMAIL_USER, app_pass)
+        mail.select("INBOX")
+
+        status, data = mail.search(None, "TEXT", utr_clean)
+        msg_ids = data[0].split()[-20:] if (status == "OK" and data and data[0]) else []
+        if not msg_ids:
+            status, data = mail.search(None, "ALL")
+            msg_ids = data[0].split()[-50:] if (status == "OK" and data and data[0]) else []
+
+        for mid in reversed(msg_ids):
+            st, mdata = mail.fetch(mid, "(RFC822)")
+            if st != "OK":
+                continue
+            msg = email.message_from_bytes(mdata[0][1])
+            subj_parts = decode_header(msg.get("Subject", ""))
+            subj = "".join(
+                p.decode(errors="ignore") if isinstance(p, bytes) else str(p)
+                for p, _ in subj_parts
+            )
+            body = _extract_email_text(msg)
+            blob = f"{subj}\n{body}"
+            blob_alnum = re.sub(r"[^A-Za-z0-9]", "", blob).upper()
+
+            if utr_clean in blob_alnum:
+                amounts = [
+                    float(x) for x in re.findall(
+                        r"(?:₹|INR|Rs\.?)\s*([0-9]+(?:\.[0-9]{1,2})?)",
+                        blob, flags=re.IGNORECASE
+                    )
+                ]
+                matched = next((a for a in amounts if abs(a - expected_amt) <= 1.0), None)
+                mail.logout()
+                return matched if matched is not None else (amounts[0] if amounts else expected_amt)
+
+        mail.logout()
+    except Exception as e:
+        logging.error(f"IMAP Error: {e}")
+    return None
+
+def credit_deposit(tx_id, uid, amt, method="UPI QR Auto", utr=None):
+    with db_lock:
+        try:
+            with sqlite3.connect('panel_v17.db', check_same_thread=False, timeout=20) as conn:
+                c = conn.cursor()
+                c.execute("SELECT status FROM transactions WHERE tx_id=?", (tx_id,))
+                tx_row = c.fetchone()
+                if not tx_row or tx_row[0] != 'PENDING':
+                    return False
+                if utr:
+                    c.execute("SELECT tx_id FROM transactions WHERE utr=? AND status='APPROVED'", (utr,))
+                    if c.fetchone():
+                        return False
+                c.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amt, uid))
+                c.execute("UPDATE transactions SET status='APPROVED', utr=? WHERE tx_id=?", (utr, tx_id))
+                conn.commit()
+        except Exception as e:
+            logging.error(f"Credit DB Error: {e}")
+            return False
+
+    try:
+        bot.send_message(uid, f"🎉 <b>AUTO DEPOSIT APPROVED!</b>\n💰 <code>₹{amt:.2f}</code> has been added to your wallet!", parse_mode="HTML")
+    except: pass
+    u_row = execute_db("SELECT first_name FROM users WHERE user_id=?", (uid,), fetch=True)
+    fname = u_row[0] if u_row else "User"
+    send_proof_log(
+        f"💳 <b>WALLET DEPOSIT VERIFIED</b> ⚡\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>User:</b> {mask_user(uid, fname)}\n"
+        f"💰 <b>Added Funds:</b> <code>₹{amt:.2f}</code>\n"
+        f"🏦 <b>Method:</b> <code>{html.escape(method)}</code>\n"
+        f"✅ <b>Status:</b> <code>Credited to Wallet</code>"
+    )
+    return True
 
 # =======================================================================================
 # 4. KEYBOARDS
@@ -246,10 +354,11 @@ def main_kb(uid):
     kb.add("📦 Order History 📜", "🤝 Referral Program 👥")
     kb.add("📞 Support 🎫")
     if uid == ADMIN_ID:
-        kb.add("🧠 Admin: Smart Sync", "👥 Admin: Manage Users")
-        kb.add("📈 Admin: Margin", "📢 Admin: Broadcast")
-        kb.add("📊 Admin: Stats", "🎫 Admin: Tickets")
-        kb.add("💾 Admin: Backup DB", "🔄 Admin: Restore DB")
+        kb.add("📋 Admin: Pending Orders", "🧠 Admin: Smart Sync")
+        kb.add("👥 Admin: Manage Users", "📈 Admin: Margin")
+        kb.add("📢 Admin: Broadcast", "📊 Admin: Stats")
+        kb.add("🎫 Admin: Tickets", "💾 Admin: Backup DB")
+        kb.add("🔄 Admin: Restore DB")
     return kb
 
 def back_cancel_kb():
@@ -283,9 +392,9 @@ def h_start(m):
     msg = (
         f"👋 <b>Welcome to Cheap SMM Panel, {html.escape(m.from_user.first_name or 'User')}!</b> 🚀\n\n"
         f"👇 <b>HOW TO GET STARTED:</b>\n"
-        f"1️⃣ Tap <b>'💳 Add Funds 💸'</b> to load your wallet\n"
+        f"1️⃣ Tap <b>'💳 Add Funds 💸'</b> to load your wallet (Auto FamPay IMAP)\n"
         f"2️⃣ Tap <b>'🛒 Browse Services 🚀'</b> (Check out <b>🔥 Cheap Services</b>!)\n"
-        f"3️⃣ Paste your public link and watch your account grow!\n\n"
+        f"3️⃣ Paste your public link — orders are reviewed in Admin Queue before dispatch!\n\n"
         f"📢 <b>Live Order Proofs:</b> {PROOF_CHANNEL}"
     )
     bot.send_message(m.chat.id, msg, parse_mode="HTML", reply_markup=main_kb(uid))
@@ -313,7 +422,7 @@ def h_step_back(m):
     elif current_state == "get_link":
         user_states.pop(uid, None)
         h_browse(m)
-    elif current_state == "fund_ss":
+    elif current_state in ("fund_ss", "fund_utr"):
         user_states[uid]["state"] = "fund_amt"
         bot.send_message(m.chat.id, "🔙 <b>Went 1 step back!</b>\n💸 <b>Enter deposit amount (₹):</b>", parse_mode="HTML", reply_markup=back_cancel_kb())
     else:
@@ -340,15 +449,24 @@ def h_profile(m):
 
 @bot.message_handler(func=lambda m: m.text == "📦 Order History 📜")
 def h_order_history(m):
-    orders = execute_db("SELECT api_order_id, quantity, cost, status, service_id FROM orders WHERE user_id=? ORDER BY placed_time DESC LIMIT 5", (m.from_user.id,), fetch_all=True)
-    if not orders: return bot.send_message(m.chat.id, "📦 <b>You haven't placed any orders yet!</b>\nTap <b>'🛒 Browse Services 🚀'</b> to start.", parse_mode="HTML")
-    msg = "📦 <b>YOUR LAST 5 ORDERS:</b>\n━━━━━━━━━━━━━━━━━━━\n"
-    for o in orders:
-        st_low = (o[3] or "").lower()
-        if st_low == "completed": badge = "✅ Completed"
-        elif st_low in ["canceled", "cancelled", "partial", "refunded"]: badge = "🔄 Refunded to Wallet"
-        else: badge = f"⚡ {o[3].capitalize()}"
-        msg += f"🧾 <b>Order ID:</b> <code>{o[0]}</code>\n🔢 <b>Qty:</b> <code>{o[1]:,}</code> | 💰 <b>Cost:</b> <code>₹{o[2]:.2f}</code>\n📊 <b>Status:</b> {badge}\n───────────────────\n"
+    pending = execute_db("SELECT temp_id, quantity, cost, platform FROM pending_orders WHERE user_id=? AND status='PENDING' ORDER BY temp_id ASC", (m.from_user.id,), fetch_all=True) or []
+    orders = execute_db("SELECT api_order_id, quantity, cost, status, service_id FROM orders WHERE user_id=? ORDER BY placed_time DESC LIMIT 5", (m.from_user.id,), fetch_all=True) or []
+    if not pending and not orders:
+        return bot.send_message(m.chat.id, "📦 <b>You haven't placed any orders yet!</b>\nTap <b>'🛒 Browse Services 🚀'</b> to start.", parse_mode="HTML")
+
+    msg = ""
+    if pending:
+        msg += "⏳ <b>AWAITING ADMIN CONFIRMATION:</b>\n━━━━━━━━━━━━━━━━━━━\n"
+        for p in pending:
+            msg += f"🔖 <b>Temp ID:</b> <code>TEMP-{p[0]}</code> | {html.escape(p[3])}\n🔢 <b>Qty:</b> <code>{p[1]:,}</code> | 💰 <b>Cost:</b> <code>₹{p[2]:.2f}</code>\n───────────────────\n"
+    if orders:
+        msg += "📦 <b>YOUR LAST 5 DISPATCHED ORDERS:</b>\n━━━━━━━━━━━━━━━━━━━\n"
+        for o in orders:
+            st_low = (o[3] or "").lower()
+            if st_low == "completed": badge = "✅ Completed"
+            elif st_low in ["canceled", "cancelled", "partial", "refunded"]: badge = "🔄 Refunded to Wallet"
+            else: badge = f"⚡ {o[3].capitalize()}"
+            msg += f"🧾 <b>Order ID:</b> <code>{o[0]}</code>\n🔢 <b>Qty:</b> <code>{o[1]:,}</code> | 💰 <b>Cost:</b> <code>₹{o[2]:.2f}</code>\n📊 <b>Status:</b> {badge}\n───────────────────\n"
     bot.send_message(m.chat.id, msg, parse_mode="HTML")
 
 @bot.message_handler(func=lambda m: m.text == "🤝 Referral Program 👥")
@@ -412,7 +530,7 @@ def h_process_free_claim(m):
     user_states.pop(uid, None)
 
 # =======================================================================================
-# 6. SUPPORT & TICKETS (NO GEMINI BLOAT)
+# 6. SUPPORT & TICKETS
 # =======================================================================================
 @bot.message_handler(func=lambda m: m.text == "📞 Support 🎫")
 def h_support(m):
@@ -451,7 +569,7 @@ def h_ticket_save(m):
     user_states.pop(uid, None)
 
 # =======================================================================================
-# 7. ADD FUNDS FLOW (WITH SCREENSHOT & DOUBLE-APPROVAL PROTECTION)
+# 7. ADD FUNDS FLOW (FAMPAY AUTO-DEPOSIT VIA GMAIL IMAP + SCREENSHOT FALLBACK)
 # =======================================================================================
 @bot.message_handler(func=lambda m: m.text == "💳 Add Funds 💸")
 def h_add_funds(m):
@@ -473,25 +591,56 @@ def h_fund_qr(m):
         amt = float(m.text.strip())
         if amt < MIN_DEPOSIT:
             return bot.send_message(m.chat.id, f"🚫 <b>Minimum deposit is ₹{MIN_DEPOSIT:.0f}!</b> Please enter ₹{MIN_DEPOSIT:.0f} or more:", parse_mode="HTML", reply_markup=back_cancel_kb())
-        user_states[m.from_user.id] = {"state": "fund_ss", "amt": amt}
+        user_states[m.from_user.id] = {"state": "fund_utr", "amt": amt}
         qr = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={urllib.parse.quote(f'upi://pay?pa={UPI_ID}&am={amt}&cu=INR')}"
         res = requests.get(qr, timeout=10)
         caption = (
-            f"💳 <b>STEP 2 of 2: Complete Payment</b>\n"
+            f"💳 <b>STEP 2 of 2: Complete FamPay / UPI Payment</b>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
             f"💰 <b>Pay Exactly:</b> <code>₹{amt:.2f}</code>\n"
             f"🏦 <b>UPI ID:</b> <code>{UPI_ID}</code> <i>(Tap to copy)</i>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
-            f"📸 <b>IMPORTANT:</b> After paying via FamPay/PhonePe/GPay, <b>send the payment screenshot right here</b> to add your funds!"
+            f"⚡ <b>AUTO DEPOSIT:</b> Send your <b>UTR / Reference ID</b> text here for automatic Gmail IMAP verification — OR send a <b>payment screenshot</b> for manual review!"
         )
         bot.send_photo(m.chat.id, BytesIO(res.content), caption=caption, parse_mode="HTML", reply_markup=back_cancel_kb())
     except:
         bot.send_message(m.chat.id, "❌ <b>Invalid input!</b> Please enter numbers only (e.g. <code>50</code>).", parse_mode="HTML")
 
+@bot.message_handler(func=lambda m: user_states.get(m.from_user.id, {}).get("state") == "fund_utr")
+def h_fund_utr_submit(m):
+    uid = m.from_user.id
+    amt = user_states[uid]["amt"]
+    utr = re.sub(r"\s+", "", m.text.strip().upper())
+    if len(utr) < 6:
+        return bot.send_message(m.chat.id, "❌ Invalid UTR/Ref ID. Send a valid UTR or payment screenshot.", parse_mode="HTML", reply_markup=back_cancel_kb())
+
+    tx = execute_db("INSERT INTO transactions (user_id, amount, status, utr) VALUES (?, ?, 'PENDING', ?)", (uid, amt, utr), return_id=True)
+    matched_amt = scan_gmail_for_utr(utr, amt)
+    if matched_amt is not None and credit_deposit(tx, uid, matched_amt, method="FamPay Email Auto", utr=utr):
+        bot.send_message(m.chat.id, f"✅ <b>Auto-Verified via Email!</b> ₹{matched_amt:.2f} credited (TXN #{tx}).", parse_mode="HTML", reply_markup=main_kb(uid))
+    else:
+        kb = InlineKeyboardMarkup(row_width=2).add(
+            InlineKeyboardButton("✅ Approve", callback_data=f"ap_{tx}_{uid}_{amt}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"rj_{tx}_{uid}")
+        )
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"🚨 <b>UTR DEPOSIT QUEUED</b>\n👤 User: <code>{uid}</code>\n💰 Amount: <code>₹{amt:.2f}</code>\n🔖 UTR: <code>{html.escape(utr)}</code>\n🧾 TXN: <code>{tx}</code>",
+                parse_mode="HTML", reply_markup=kb
+            )
+        except: pass
+        bot.send_message(
+            m.chat.id,
+            f"⏳ <b>UTR #{utr} Queued (TXN #{tx})</b>\nGmail auto-checker will credit it automatically once the email arrives.",
+            parse_mode="HTML", reply_markup=main_kb(uid)
+        )
+    user_states.pop(uid, None)
+
 @bot.message_handler(content_types=['photo'])
 def h_payment_ss(m):
     uid = m.from_user.id
-    if user_states.get(uid, {}).get("state") == "fund_ss":
+    if user_states.get(uid, {}).get("state") in ("fund_ss", "fund_utr"):
         amt = user_states[uid]["amt"]
         tx = execute_db("INSERT INTO transactions (user_id, amount, status) VALUES (?, ?, 'PENDING')", (uid, amt), return_id=True)
         kb = InlineKeyboardMarkup(row_width=2).add(
@@ -521,30 +670,14 @@ def h_admin_approval(c):
     p = c.data.split("_")
     action, tx, uid = p[0], int(p[1]), int(p[2])
 
-    # Double-click safety check
     tx_row = execute_db("SELECT status FROM transactions WHERE tx_id=?", (tx,), fetch=True)
     if not tx_row or tx_row[0] != 'PENDING':
         return bot.edit_message_caption(f"⚠️ <b>TXN-{tx} Already Processed ({tx_row[0] if tx_row else 'Done'})</b>", c.message.chat.id, c.message.message_id, parse_mode="HTML")
 
     if action == "ap":
         amt = float(p[3])
-        execute_db("UPDATE users SET balance=balance+? WHERE user_id=?", (amt, uid))
-        execute_db("UPDATE transactions SET status='APPROVED' WHERE tx_id=?", (tx,))
+        credit_deposit(tx, uid, amt, method="Admin Manual UPI")
         bot.edit_message_caption(f"✅ <b>APPROVED TXN-{tx}</b> | Added ₹{amt:.2f} to {uid}", c.message.chat.id, c.message.message_id, parse_mode="HTML")
-        try:
-            bot.send_message(uid, f"🎉 <b>PAYMENT APPROVED!</b>\n💰 <code>₹{amt:.2f}</code> has been added to your wallet!", parse_mode="HTML")
-        except: pass
-
-        u_row = execute_db("SELECT first_name FROM users WHERE user_id=?", (uid,), fetch=True)
-        fname = u_row[0] if u_row else "User"
-        send_proof_log(
-            f"💳 <b>WALLET DEPOSIT VERIFIED</b> ⚡\n"
-            f"━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>User:</b> {mask_user(uid, fname)}\n"
-            f"💰 <b>Added Funds:</b> <code>₹{amt:.2f}</code>\n"
-            f"🏦 <b>Method:</b> <code>UPI QR Instant</code>\n"
-            f"✅ <b>Status:</b> <code>Credited to Wallet</code>"
-        )
     else:
         execute_db("UPDATE transactions SET status='REJECTED' WHERE tx_id=?", (tx,))
         bot.edit_message_caption(f"❌ <b>REJECTED TXN-{tx}</b>", c.message.chat.id, c.message.message_id, parse_mode="HTML")
@@ -553,20 +686,147 @@ def h_admin_approval(c):
         except: pass
 
 # =======================================================================================
-# 8. ADMIN DASHBOARD & ENHANCED SMART SYNC
+# 8. ADMIN DASHBOARD, PENDING ORDERS QUEUE & ENHANCED SMART SYNC
 # =======================================================================================
+def _dispatch_pending_order(temp_id):
+    row = execute_db(
+        "SELECT temp_id, user_id, first_name, service_id, provider, provider_service_id, platform, service_name, link, quantity, cost, profit, status "
+        "FROM pending_orders WHERE temp_id=?", (temp_id,), fetch=True
+    )
+    if not row or row[12] != 'PENDING':
+        return False, "Already processed"
+
+    _, uid, fname, sid, prov, prov_sid, plat, svc_name, link, qty, cost, profit, _ = row
+    api_res, prov_used = call_provider_api(prov, 'add', {'service': prov_sid, 'link': link, 'quantity': qty})
+
+    if api_res and 'order' in api_res:
+        real_oid = str(api_res['order'])
+        execute_db("UPDATE pending_orders SET status='APPROVED' WHERE temp_id=?", (temp_id,))
+        execute_db(
+            "INSERT INTO orders (user_id, provider, api_order_id, service_id, quantity, cost, profit, auto_refill) VALUES (?,?,?,?,?,?,?,1)",
+            (uid, prov_used, real_oid, sid, qty, cost, profit)
+        )
+        try:
+            bot.send_message(
+                uid,
+                f"✅ <b>ORDER CONFIRMED & DISPATCHED!</b> 🎉\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"🔖 <b>Temp ID:</b> <code>TEMP-{temp_id}</code>\n"
+                f"🧾 <b>Order ID:</b> <code>{html.escape(real_oid)}</code>\n"
+                f"🌐 <b>Platform:</b> {html.escape(plat)}\n"
+                f"📌 <b>Service:</b> {html.escape(clean_service_name(svc_name, 40))}\n"
+                f"🔗 <b>Link:</b> <code>{html.escape(link)}</code>\n"
+                f"🔢 <b>Quantity:</b> <code>{qty:,}</code>\n"
+                f"💰 <b>Amount Paid:</b> <code>₹{cost:.2f}</code>",
+                parse_mode="HTML", disable_web_page_preview=True
+            )
+        except: pass
+
+        send_proof_log(
+            f"🚀 <b>ORDER CONFIRMED & DISPATCHED</b> ⚡\n"
+            f"━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Buyer:</b> {mask_user(uid, fname)}\n"
+            f"🌐 <b>Platform:</b> {html.escape(plat)}\n"
+            f"📦 <b>Service:</b> {html.escape(clean_service_name(svc_name, 32))}\n"
+            f"🔢 <b>Quantity:</b> <code>{qty:,}</code>\n"
+            f"💰 <b>Amount Paid:</b> <code>₹{cost:.2f}</code>\n"
+            f"🧾 <b>Order ID:</b> <code>#{html.escape(real_oid)}</code>\n"
+            f"🤖 <b>Order via:</b> @{bot.get_me().username}"
+        )
+        reset_temp_order_sequence_if_empty()
+        return True, real_oid
+    else:
+        err = api_res.get('error', 'API error') if isinstance(api_res, dict) else 'API error'
+        return False, str(err)
+
+def _reject_pending_order(temp_id):
+    row = execute_db(
+        "SELECT temp_id, user_id, service_name, quantity, cost, status FROM pending_orders WHERE temp_id=?",
+        (temp_id,), fetch=True
+    )
+    if not row or row[5] != 'PENDING':
+        return False
+    _, uid, svc_name, qty, cost, _ = row
+    execute_db("UPDATE pending_orders SET status='REJECTED' WHERE temp_id=?", (temp_id,))
+    execute_db("UPDATE users SET balance=balance+?, total_spent=MAX(0.0, total_spent-?) WHERE user_id=?", (cost, cost, uid))
+    try:
+        bot.send_message(
+            uid,
+            f"❌ <b>ORDER REJECTED & REFUNDED</b> 🔄\n"
+            f"🔖 <b>Temp ID:</b> <code>TEMP-{temp_id}</code>\n"
+            f"📌 <b>Service:</b> {html.escape(clean_service_name(svc_name, 35))}\n"
+            f"🔢 <b>Quantity:</b> <code>{qty:,}</code>\n"
+            f"💰 <b>Refunded:</b> <code>+₹{cost:.2f}</code>",
+            parse_mode="HTML"
+        )
+    except: pass
+    reset_temp_order_sequence_if_empty()
+    return True
+
+@bot.message_handler(func=lambda m: m.text == "📋 Admin: Pending Orders" and m.from_user.id == ADMIN_ID)
+def h_admin_pending_orders(m):
+    rows = execute_db(
+        "SELECT temp_id, user_id, platform, service_name, link, quantity, cost FROM pending_orders WHERE status='PENDING' ORDER BY temp_id ASC LIMIT 10",
+        fetch_all=True
+    ) or []
+    if not rows:
+        reset_temp_order_sequence_if_empty()
+        return bot.send_message(ADMIN_ID, "✅ <b>Pending Orders Queue is Empty!</b> Temp ID counter reset to <code>TEMP-1</code>.", parse_mode="HTML")
+
+    kb_all = InlineKeyboardMarkup().add(InlineKeyboardButton("⚡ Approve All Pending", callback_data="pord_all"))
+    bot.send_message(ADMIN_ID, f"📋 <b>PENDING ORDERS ({len(rows)} shown):</b>", parse_mode="HTML", reply_markup=kb_all)
+
+    for tid, uid, plat, sname, link, qty, cost in rows:
+        kb = InlineKeyboardMarkup(row_width=2).add(
+            InlineKeyboardButton("✅ Approve", callback_data=f"pord_ap_{tid}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"pord_rj_{tid}")
+        )
+        msg = (
+            f"🔖 <b>TEMP-{tid}</b> | User <code>{uid}</code>\n"
+            f"🌐 {html.escape(plat)} | {html.escape(clean_service_name(sname, 35))}\n"
+            f"🔗 <code>{html.escape(link)}</code>\n"
+            f"🔢 Qty: <code>{qty:,}</code> | 💰 Cost: <code>₹{cost:.2f}</code>"
+        )
+        bot.send_message(ADMIN_ID, msg, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("pord_"))
+def h_pending_order_callbacks(c):
+    if c.from_user.id != ADMIN_ID: return
+    bot.answer_callback_query(c.id)
+    if c.data == "pord_all":
+        rows = execute_db("SELECT temp_id FROM pending_orders WHERE status='PENDING' ORDER BY temp_id ASC", fetch_all=True) or []
+        ok, fail = 0, 0
+        for (tid,) in rows:
+            success, _ = _dispatch_pending_order(tid)
+            if success: ok += 1
+            else: fail += 1
+        reset_temp_order_sequence_if_empty()
+        bot.edit_message_text(f"⚡ <b>Approve All Finished:</b> ✅ {ok} dispatched | ❌ {fail} failed.", c.message.chat.id, c.message.message_id, parse_mode="HTML")
+        return
+
+    parts = c.data.split("_")
+    action, tid = parts[1], int(parts[2])
+    if action == "ap":
+        success, info = _dispatch_pending_order(tid)
+        if success:
+            bot.edit_message_text(f"✅ <b>TEMP-{tid} Approved</b> → Order ID <code>{html.escape(info)}</code>", c.message.chat.id, c.message.message_id, parse_mode="HTML")
+        else:
+            bot.edit_message_text(f"⚠️ <b>TEMP-{tid} Dispatch Failed:</b> <code>{html.escape(info)}</code>", c.message.chat.id, c.message.message_id, parse_mode="HTML")
+    elif action == "rj":
+        if _reject_pending_order(tid):
+            bot.edit_message_text(f"❌ <b>TEMP-{tid} Rejected & Refunded.</b>", c.message.chat.id, c.message.message_id, parse_mode="HTML")
+
 @bot.message_handler(func=lambda m: m.text == "📊 Admin: Stats" or m.text == "/stats")
 def h_admin_stats(m):
     if m.from_user.id != ADMIN_ID: return
-    
     profit_row = execute_db("SELECT SUM(profit) FROM orders WHERE date(placed_time) = date('now') AND status NOT IN ('Canceled', 'Partial', 'Refunded')", fetch=True)
     profit_today = profit_row[0] if profit_row and profit_row[0] else 0.0
-    
     active_users = execute_db("SELECT COUNT(*) FROM users WHERE is_banned=0", fetch=True)[0]
     wallet_funds = execute_db("SELECT SUM(balance) FROM users", fetch=True)[0] or 0.0
     orders_today = execute_db("SELECT COUNT(*) FROM orders WHERE date(placed_time) = date('now')", fetch=True)[0]
+    pending_q = execute_db("SELECT COUNT(*) FROM pending_orders WHERE status='PENDING'", fetch=True)[0]
     cheap_count = execute_db("SELECT COUNT(*) FROM managed_services WHERE is_cheap=1 AND disabled=0", fetch=True)[0]
-    
+
     msg = (
         f"📊 <b>ADMIN ANALYTICS DASHBOARD</b> 📊\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
@@ -574,6 +834,7 @@ def h_admin_stats(m):
         f"👥 <b>Total Active Users:</b> <code>{active_users}</code>\n"
         f"💰 <b>Funds Sitting in Wallets:</b> <code>₹{wallet_funds:.2f}</code>\n"
         f"📦 <b>Orders Placed Today:</b> <code>{orders_today}</code>\n"
+        f"⏳ <b>Pending Queue:</b> <code>{pending_q}</code>\n"
         f"🔥 <b>Ultra-Cheap Services Active:</b> <code>{cheap_count}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━"
     )
@@ -590,14 +851,12 @@ def h_admin_manage_uid(m):
     except: return bot.send_message(ADMIN_ID, "❌ User ID must be numbers.", reply_markup=back_cancel_kb())
     user = execute_db("SELECT username, first_name, balance, total_spent, is_banned FROM users WHERE user_id=?", (target_uid,), fetch=True)
     if not user: return bot.send_message(ADMIN_ID, "❌ User not found.")
-    
     status = "🔴 BANNED" if user[4] else "🟢 ACTIVE"
     msg = f"👤 <b>USER</b> <code>{target_uid}</code> (@{user[0]})\n💰 <b>Wallet:</b> ₹{user[2]:.2f}\n📈 <b>Spent:</b> ₹{user[3]:.2f}\n🛡️ <b>Status:</b> {status}\n\n👇 <i>Select action:</i>"
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(InlineKeyboardButton("➕ Add Balance", callback_data=f"adm_add_{target_uid}"), InlineKeyboardButton("➖ Deduct Balance", callback_data=f"adm_sub_{target_uid}"))
     if user[4]: kb.add(InlineKeyboardButton("✅ Unban User", callback_data=f"adm_unban_{target_uid}"))
     else: kb.add(InlineKeyboardButton("🚫 Ban User", callback_data=f"adm_ban_{target_uid}"))
-    
     user_states.pop(ADMIN_ID, None)
     bot.send_message(ADMIN_ID, msg, parse_mode="HTML", reply_markup=main_kb(ADMIN_ID))
     bot.send_message(ADMIN_ID, "⚙️ <b>Actions:</b>", parse_mode="HTML", reply_markup=kb)
@@ -608,7 +867,6 @@ def h_admin_user_actions(c):
     bot.answer_callback_query(c.id)
     parts = c.data.split("_")
     action, target_uid = parts[1], int(parts[2])
-    
     if action == "add":
         user_states[ADMIN_ID] = {"state": "wait_adm_add", "uid": target_uid}
         bot.send_message(ADMIN_ID, f"➕ Enter amount to <b>ADD</b> to User <code>{target_uid}</code>:", parse_mode="HTML", reply_markup=back_cancel_kb())
@@ -628,7 +886,6 @@ def h_admin_bal_adjust(m):
     action, target_uid = state_data["state"], state_data["uid"]
     try: amt = float(m.text.strip())
     except: return bot.send_message(ADMIN_ID, "❌ Numbers only.", reply_markup=back_cancel_kb())
-    
     if action == "wait_adm_add":
         execute_db("UPDATE users SET balance=balance+? WHERE user_id=?", (amt, target_uid))
         bot.send_message(ADMIN_ID, f"✅ <b>Added ₹{amt:.2f}</b> to <code>{target_uid}</code>.", parse_mode="HTML", reply_markup=main_kb(ADMIN_ID))
@@ -650,9 +907,7 @@ def h_admin_smart_sync(m):
 
     margin_row = execute_db("SELECT value FROM settings WHERE key='global_margin'", fetch=True)
     margin = float(margin_row[0]) if margin_row else 1.50
-
-    categories = {}
-    platform_all_candidates = {}
+    categories, platform_all_candidates = {}, {}
 
     for s in res:
         try:
@@ -660,51 +915,31 @@ def h_admin_smart_sync(m):
             if rate <= 0: continue
             cat_name = s.get('category', 'General').strip()
             svc_name = s.get('name', 'Service').strip()
-            # Strict category-first platform detection
             platform = detect_platform(cat_name, svc_name)
-            s['_platform'] = platform
-            s['_rate'] = rate
-
-            if cat_name not in categories: categories[cat_name] = []
-            categories[cat_name].append(s)
-
-            if platform not in platform_all_candidates: platform_all_candidates[platform] = []
-            platform_all_candidates[platform].append(s)
-        except:
-            continue
+            s['_platform'], s['_rate'] = platform, rate
+            categories.setdefault(cat_name, []).append(s)
+            platform_all_candidates.setdefault(platform, []).append(s)
+        except: continue
 
     selected_services = {}
-
-    # 1. Select best services per category for standard browsing
     for cat_name, svcs in categories.items():
         cat_lower = cat_name.lower()
         if any(x in cat_lower for x in ['like', 'view', 'share', 'impression', 'reach']):
-            svcs.sort(key=lambda x: x['_rate'])
-            best = svcs[:3]
+            svcs.sort(key=lambda x: x['_rate']); best = svcs[:3]
         elif any(x in cat_lower for x in ['follower', 'subscriber', 'member']):
-            hq = [x for x in svcs if any(k in x.get('name', '').lower() for k in ['refill', 'guarantee', 'hq', 'non drop', 'real'])]
-            if not hq: hq = svcs
-            hq.sort(key=lambda x: x['_rate'])
-            best = hq[:3]
+            hq = [x for x in svcs if any(k in x.get('name', '').lower() for k in ['refill', 'guarantee', 'hq', 'non drop', 'real'])] or svcs
+            hq.sort(key=lambda x: x['_rate']); best = hq[:3]
         else:
-            svcs.sort(key=lambda x: x['_rate'])
-            best = svcs[:2]
+            svcs.sort(key=lambda x: x['_rate']); best = svcs[:2]
+        for s in best: selected_services[int(s['service'])] = (s, 0)
 
-        for s in best:
-            sid = int(s['service'])
-            selected_services[sid] = (s, 0) # 0 = standard, will upgrade to 1 if ultra cheap
-
-    # 2. Pick the Top 10 ULTRA CHEAPEST services per social media platform for the "🔥 Cheap Services" hub
     cheap_total = 0
     for plat, svcs in platform_all_candidates.items():
         svcs.sort(key=lambda x: x['_rate'])
-        cheapest_for_plat = svcs[:10]
-        for s in cheapest_for_plat:
-            sid = int(s['service'])
-            selected_services[sid] = (s, 1) # Mark is_cheap = 1!
+        for s in svcs[:10]:
+            selected_services[int(s['service'])] = (s, 1)
             cheap_total += 1
 
-    # 3. Batch insert everything cleanly
     rows_to_insert = []
     for sid, (s, is_cheap_flag) in selected_services.items():
         try:
@@ -712,31 +947,19 @@ def h_admin_smart_sync(m):
             cat_name = s.get('category', 'General').strip()
             name = s.get('name', 'Service').strip()
             rate = s['_rate']
-            min_q = int(s.get('min', 10))
-            max_q = int(s.get('max', 100000))
+            min_q, max_q = int(s.get('min', 10)), int(s.get('max', 100000))
             avg = "10-30 Mins" if any(w in name.lower() for w in ["instant", "fast"]) else "1-6 Hours"
             rows_to_insert.append((sid, platform, cat_name, name, 'provider_primary', sid, rate, min_q, max_q, avg, margin, 0, is_cheap_flag))
-        except:
-            continue
+        except: continue
 
     execute_db("DELETE FROM managed_services")
     execute_db(
         """INSERT OR REPLACE INTO managed_services 
         (service_id, platform, category, name, provider, provider_service_id, rate, min_qty, max_qty, avg_time, margin, disabled, is_cheap) 
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        rows_to_insert,
-        many=True
+        rows_to_insert, many=True
     )
-
-    bot.send_message(
-        ADMIN_ID,
-        f"✅ <b>Smart Sync v2.0 Complete!</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📦 <b>Total Curated Services:</b> <code>{len(rows_to_insert)}</code>\n"
-        f"🔥 <b>Ultra-Cheap Hub Services:</b> <code>{cheap_total}</code>\n"
-        f"🎯 <b>Platform Separation:</b> Strict Category-First Active",
-        parse_mode="HTML"
-    )
+    bot.send_message(ADMIN_ID, f"✅ <b>Smart Sync v2.0 Complete!</b>\n📦 Curated: <code>{len(rows_to_insert)}</code> | 🔥 Cheap Hub: <code>{cheap_total}</code>", parse_mode="HTML")
 
 @bot.message_handler(func=lambda m: m.text == "📈 Admin: Margin" and m.from_user.id == ADMIN_ID)
 def h_admin_margin(m):
@@ -818,12 +1041,11 @@ def handle_document_upload(m):
             if os.path.exists(temp_file): os.remove(temp_file)
 
 # =======================================================================================
-# 9. PLATFORM BROWSING, 🔥 CHEAP SERVICES HUB & GUIDED BUYING
+# 9. PLATFORM BROWSING, 🔥 CHEAP SERVICES HUB & GUIDED BUYING (QUEUED FOR ADMIN)
 # =======================================================================================
 def build_platforms_kb():
     platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 ORDER BY platform ASC", fetch_all=True)
     kb = InlineKeyboardMarkup(row_width=2)
-    # Dedicated Cheap Services Column at the very top!
     kb.row(InlineKeyboardButton("🔥 Cheap Services (Ultra Low Price) 💸", callback_data="cheap_hub"))
     btns = [InlineKeyboardButton(f"{p[0]}", callback_data=f"plt_{idx}") for idx, p in enumerate(platforms)]
     kb.add(*btns)
@@ -836,75 +1058,39 @@ def h_browse(m):
     kb, has_platforms = build_platforms_kb()
     if not has_platforms:
         return bot.send_message(m.chat.id, "⚠️ No services loaded! Admin needs to run Smart Sync.")
-    msg = (
-        "🛒 <b>CHOOSE YOUR PLATFORM OR CHEAP HUB:</b> 🌐✨\n"
-        "━━━━━━━━━━━━━━━━━━━\n"
-        "🔥 <b>Tip:</b> Tap <b>'🔥 Cheap Services'</b> for our lowest wholesale rates sorted by social media app!\n"
-        "👇 <i>Select an option below:</i>"
-    )
-    bot.send_message(m.chat.id, msg, parse_mode="HTML", reply_markup=kb)
+    bot.send_message(m.chat.id, "🛒 <b>CHOOSE YOUR PLATFORM OR CHEAP HUB:</b> 🌐✨", parse_mode="HTML", reply_markup=kb)
 
 @bot.callback_query_handler(func=lambda c: c.data == "back_platforms")
 def h_back_platforms(c):
     bot.answer_callback_query(c.id)
     kb, _ = build_platforms_kb()
-    msg = (
-        "🛒 <b>CHOOSE YOUR PLATFORM OR CHEAP HUB:</b> 🌐✨\n"
-        "━━━━━━━━━━━━━━━━━━━\n"
-        "🔥 <b>Tip:</b> Tap <b>'🔥 Cheap Services'</b> for our lowest wholesale rates!\n"
-        "👇 <i>Select an option below:</i>"
-    )
-    bot.edit_message_text(msg, c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
+    bot.edit_message_text("🛒 <b>CHOOSE YOUR PLATFORM OR CHEAP HUB:</b> 🌐✨", c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
-# ---------------- 🔥 CHEAP SERVICES FLOW ----------------
 @bot.callback_query_handler(func=lambda c: c.data == "cheap_hub")
 def h_cheap_hub(c):
     bot.answer_callback_query(c.id)
-    platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 AND is_cheap=1 ORDER BY platform ASC", fetch_all=True)
-    if not platforms:
-        platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 ORDER BY platform ASC", fetch_all=True)
+    platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 AND is_cheap=1 ORDER BY platform ASC", fetch_all=True) or execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 ORDER BY platform ASC", fetch_all=True)
     kb = InlineKeyboardMarkup(row_width=2)
     btns = [InlineKeyboardButton(f"🔥 {p[0]}", callback_data=f"cplt_{idx}") for idx, p in enumerate(platforms)]
     kb.add(*btns)
     kb.row(InlineKeyboardButton("🔙 Back to Main Services", callback_data="back_platforms"))
-    msg = (
-        "🔥 <b>ULTRA CHEAP SERVICES HUB</b> 💸\n"
-        "━━━━━━━━━━━━━━━━━━━\n"
-        "Welcome to the budget zone! Here you get the <b>absolute lowest-priced services</b> separated cleanly by social media platform.\n\n"
-        "👇 <i>Choose your social media platform:</i>"
-    )
-    bot.edit_message_text(msg, c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
+    bot.edit_message_text("🔥 <b>ULTRA CHEAP SERVICES HUB</b> 💸", c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("cplt_"))
 def h_cheap_platform_services(c):
     bot.answer_callback_query(c.id)
     p_idx = int(c.data.split("_")[1])
-    platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 AND is_cheap=1 ORDER BY platform ASC", fetch_all=True)
-    if not platforms:
-        platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 ORDER BY platform ASC", fetch_all=True)
+    platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 AND is_cheap=1 ORDER BY platform ASC", fetch_all=True) or execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 ORDER BY platform ASC", fetch_all=True)
     if p_idx >= len(platforms): return
     platform_name = platforms[p_idx][0]
-
-    svcs = execute_db(
-        "SELECT service_id, name, rate, margin, avg_time FROM managed_services WHERE platform=? AND disabled=0 ORDER BY (rate * margin) ASC LIMIT 12",
-        (platform_name,), fetch_all=True
-    )
+    svcs = execute_db("SELECT service_id, name, rate, margin, avg_time FROM managed_services WHERE platform=? AND disabled=0 ORDER BY (rate * margin) ASC LIMIT 12", (platform_name,), fetch_all=True)
     kb = InlineKeyboardMarkup(row_width=1)
     for s in svcs:
         price = s[2] * s[3]
         dot, _, _ = get_service_health_and_speed(s[1], s[4])
-        short_name = clean_service_name(s[1], max_len=23)
-        kb.add(InlineKeyboardButton(f"{dot} ₹{price:.2f}/1K | {short_name}", callback_data=f"ccard_{s[0]}_{p_idx}"))
+        kb.add(InlineKeyboardButton(f"{dot} ₹{price:.2f}/1K | {clean_service_name(s[1], 23)}", callback_data=f"ccard_{s[0]}_{p_idx}"))
     kb.add(InlineKeyboardButton("🔙 Back to Cheap Platforms", callback_data="cheap_hub"))
-
-    msg = (
-        f"🔥 <b>CHEAPEST {html.escape(platform_name.upper())} SERVICES</b> 💸\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🟢 = Optimal Speed | 🟡 = Normal Load\n"
-        f"<i>Prices are shown first so you never miss the rate!</i>\n\n"
-        f"👇 <i>Tap any service to view full details & order:</i>"
-    )
-    bot.edit_message_text(msg, c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
+    bot.edit_message_text(f"🔥 <b>CHEAPEST {html.escape(platform_name.upper())} SERVICES</b> 💸", c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("ccard_"))
 def h_cheap_card_view(c):
@@ -914,27 +1100,20 @@ def h_cheap_card_view(c):
     if not svc: return
     final_price = svc[3] * svc[7]
     _, speed_bar, health_txt = get_service_health_and_speed(svc[2], svc[6])
-
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("🚀 Order This Cheap Service Now", callback_data=f"buy_{svc[0]}"))
-    kb.add(InlineKeyboardButton("🔙 Back to Cheap List", callback_data=f"cplt_{p_idx}"))
-
+    kb = InlineKeyboardMarkup(row_width=1).add(
+        InlineKeyboardButton("🚀 Order This Cheap Service Now", callback_data=f"buy_{svc[0]}"),
+        InlineKeyboardButton("🔙 Back to Cheap List", callback_data=f"cplt_{p_idx}")
+    )
     msg = (
         f"🔥 <b>ULTRA CHEAP SERVICE CARD</b> 📋\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🌐 <b>Platform:</b> {html.escape(svc[1])}\n"
-        f"📁 <b>Category:</b> {html.escape(svc[8])}\n"
         f"📌 <b>Full Name:</b> {html.escape(svc[2])}\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
         f"💰 <b>Price:</b> <code>₹{final_price:.2f}</code> per 1,000\n"
         f"📊 <b>Limits:</b> Min <code>{svc[4]:,}</code> — Max <code>{svc[5]:,}</code>\n"
-        f"🩺 <b>Service Health:</b> <code>{health_txt}</code>\n"
-        f"⏱️ <b>Live Speedometer:</b>\n<code>{speed_bar}</code>\n"
-        f"🛡️ <b>Safe Auto-Refund:</b> <code>100% Protected</code>"
+        f"🩺 <b>Health:</b> <code>{health_txt}</code>\n"
+        f"⏱️ <code>{speed_bar}</code>"
     )
     bot.edit_message_text(msg, c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
-# ---------------- STANDARD PLATFORM FLOW ----------------
 @bot.callback_query_handler(func=lambda c: c.data.startswith("plt_"))
 def h_platform_view(c):
     bot.answer_callback_query(c.id)
@@ -948,13 +1127,12 @@ def h_platform_view(c):
         short_cat = cat[0][:38] + ".." if len(cat[0]) > 40 else cat[0]
         kb.add(InlineKeyboardButton(f"📁 {short_cat}", callback_data=f"cat_{idx}_{c_idx}"))
     kb.add(InlineKeyboardButton("🔙 Back to Platforms", callback_data="back_platforms"))
-    bot.edit_message_text(f"📂 <b>{html.escape(platform_name.upper())} CATEGORIES</b> 🚀\n━━━━━━━━━━━━━━━━━━━\n👇 <i>Select a category:</i>", c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
+    bot.edit_message_text(f"📂 <b>{html.escape(platform_name.upper())} CATEGORIES</b> 🚀", c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("cat_"))
 def h_category_services(c):
     bot.answer_callback_query(c.id)
-    _, p_idx, c_idx = c.data.split("_")
-    p_idx, c_idx = int(p_idx), int(c_idx)
+    _, p_idx, c_idx = map(int, c.data.split("_"))
     platforms = execute_db("SELECT DISTINCT platform FROM managed_services WHERE disabled=0 ORDER BY platform ASC", fetch_all=True)
     if p_idx >= len(platforms): return
     platform_name = platforms[p_idx][0]
@@ -966,16 +1144,9 @@ def h_category_services(c):
     for s in svcs:
         price = s[2] * s[3]
         dot, _, _ = get_service_health_and_speed(s[1], s[4])
-        short_name = clean_service_name(s[1], max_len=23)
-        kb.add(InlineKeyboardButton(f"{dot} ₹{price:.2f}/1K | {short_name}", callback_data=f"card_{s[0]}_{p_idx}_{c_idx}"))
+        kb.add(InlineKeyboardButton(f"{dot} ₹{price:.2f}/1K | {clean_service_name(s[1], 23)}", callback_data=f"card_{s[0]}_{p_idx}_{c_idx}"))
     kb.add(InlineKeyboardButton(f"🔙 Back to {platform_name}", callback_data=f"plt_{p_idx}"))
-    bot.edit_message_text(
-        f"📂 <b>{html.escape(category_name.upper())}</b> 📊\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🟢 = Optimal Speed | 🟡 = Normal Load\n"
-        f"👇 <i>Tap a service to view full name, speedometer & order:</i>",
-        c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb
-    )
+    bot.edit_message_text(f"📂 <b>{html.escape(category_name.upper())}</b> 📊", c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("card_"))
 def h_card_view(c):
@@ -985,23 +1156,20 @@ def h_card_view(c):
     if not svc: return
     final_price = svc[3] * svc[7]
     _, speed_bar, health_txt = get_service_health_and_speed(svc[2], svc[6])
-
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("🚀 Order This Service Now", callback_data=f"buy_{svc[0]}"))
-    kb.add(InlineKeyboardButton("🔙 Back to Services", callback_data=f"cat_{p_idx}_{c_idx}"))
+    kb = InlineKeyboardMarkup(row_width=1).add(
+        InlineKeyboardButton("🚀 Order This Service Now", callback_data=f"buy_{svc[0]}"),
+        InlineKeyboardButton("🔙 Back to Services", callback_data=f"cat_{p_idx}_{c_idx}")
+    )
     msg = (
         f"🏷️ <b>SERVICE DETAILS & HEALTH</b> 📋\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
         f"📌 <b>Full Name:</b> {html.escape(svc[2])}\n"
         f"💰 <b>Price:</b> <code>₹{final_price:.2f}</code> per 1,000\n"
         f"📊 <b>Limits:</b> Min <code>{svc[4]:,}</code> — Max <code>{svc[5]:,}</code>\n"
-        f"🩺 <b>Service Health:</b> <code>{health_txt}</code>\n"
-        f"⏱️ <b>Live Speedometer:</b>\n<code>{speed_bar}</code>\n"
-        f"♻️ <b>Protection:</b> <code>Auto-Refund Active</code> 🛡️"
+        f"🩺 <b>Health:</b> <code>{health_txt}</code>\n"
+        f"⏱️ <code>{speed_bar}</code>"
     )
     bot.edit_message_text(msg, c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=kb)
 
-# ---------------- GUIDED ORDERING & SMART LINK VALIDATOR ----------------
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy_"))
 def h_buy_service(c):
     bot.answer_callback_query(c.id)
@@ -1010,26 +1178,7 @@ def h_buy_service(c):
     svc = execute_db("SELECT platform, name, min_qty, max_qty, rate, margin FROM managed_services WHERE service_id=?", (sid,), fetch=True)
     if not svc: return
     user_states[c.from_user.id] = {"state": "get_link", "sid": sid}
-
-    plat = svc[0]
-    if "Instagram" in plat: ex = "https://www.instagram.com/p/Cxxxx/ or profile link"
-    elif "Telegram" in plat: ex = "https://t.me/yourchannel or post link"
-    elif "YouTube" in plat: ex = "https://youtu.be/xxxx or channel link"
-    else: ex = "https://... (Full public link)"
-
-    guide_msg = (
-        f"🧭 <b>ORDER GUIDE — STEP 1 of 2 (TARGET LINK)</b> 🔗\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📌 <b>Selected:</b> {html.escape(svc[1][:55])}\n"
-        f"🌐 <b>Platform:</b> {html.escape(plat)}\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ <b>CHECKLIST BEFORE SENDING LINK:</b>\n"
-        f"1️⃣ Your account/channel/post <b>MUST BE PUBLIC</b> (Not Private!).\n"
-        f"2️⃣ Send a valid <b>{html.escape(plat)}</b> link.\n"
-        f"3️⃣ Example: <code>{ex}</code>\n\n"
-        f"👇 <b>Paste your target link below:</b>"
-    )
-    bot.send_message(c.message.chat.id, guide_msg, parse_mode="HTML", reply_markup=back_cancel_kb())
+    bot.send_message(c.message.chat.id, f"🧭 <b>STEP 1 of 2: Send Target Link</b>\n🌐 Platform: <b>{html.escape(svc[0])}</b>", parse_mode="HTML", reply_markup=back_cancel_kb())
 
 @bot.message_handler(func=lambda m: user_states.get(m.from_user.id, {}).get("state") == "get_link")
 def h_link_input(m):
@@ -1039,118 +1188,74 @@ def h_link_input(m):
     if not svc:
         user_states.pop(uid, None)
         return bot.send_message(m.chat.id, "❌ Service no longer available.", reply_markup=main_kb(uid))
-
-    # Smart Auto-Link Validator check
     is_valid, result_or_err = validate_order_link(svc[0], m.text)
     if not is_valid:
         return bot.send_message(m.chat.id, result_or_err, parse_mode="HTML", reply_markup=back_cancel_kb())
-
     unit_price = svc[4] * svc[5]
-    min_q, max_q = svc[2], svc[3]
-    sample_qty = max(min_q, 100) if 100 <= max_q else min_q
-    sample_cost = (sample_qty / 1000.0) * unit_price
-
     user_states[uid].update({"state": "get_qty", "link": result_or_err})
-    msg = (
-        f"✅ <b>Link Verified & Locked!</b> 🔗\n"
-        f"🔍 <b>Preview:</b> <code>{html.escape(result_or_err)}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🧭 <b>ORDER GUIDE — STEP 2 of 2 (QUANTITY)</b> 🔢\n"
-        f"📊 <b>Allowed Range:</b> Min <code>{min_q:,}</code> — Max <code>{max_q:,}</code>\n"
-        f"💰 <b>Rate:</b> <code>₹{unit_price:.2f}</code> per 1,000\n"
-        f"💡 <i>Example: Typing <code>{sample_qty}</code> will cost <code>₹{sample_cost:.2f}</code></i>\n\n"
-        f"👇 <b>Type the quantity in numbers only (e.g. {sample_qty}):</b>"
+    bot.send_message(
+        m.chat.id,
+        f"✅ <b>Link Locked!</b> <code>{html.escape(result_or_err)}</code>\n🧭 <b>STEP 2 of 2: Quantity</b> (Min <code>{svc[2]:,}</code> — Max <code>{svc[3]:,}</code>, Rate <code>₹{unit_price:.2f}/1K</code>)",
+        parse_mode="HTML", reply_markup=back_cancel_kb(), disable_web_page_preview=True
     )
-    bot.send_message(m.chat.id, msg, parse_mode="HTML", reply_markup=back_cancel_kb(), disable_web_page_preview=True)
 
 @bot.message_handler(func=lambda m: user_states.get(m.from_user.id, {}).get("state") == "get_qty")
 def h_qty_input(m):
     uid = m.from_user.id
     state = user_states[uid]
-    try:
-        qty = int(m.text.strip().replace(",", ""))
-    except:
-        return bot.send_message(m.chat.id, "❌ <b>Invalid Quantity!</b> Please type numbers only (e.g. <code>500</code> or <code>1000</code>).", parse_mode="HTML", reply_markup=back_cancel_kb())
+    try: qty = int(m.text.strip().replace(",", ""))
+    except: return bot.send_message(m.chat.id, "❌ Numbers only.", reply_markup=back_cancel_kb())
 
     svc = execute_db("SELECT provider, provider_service_id, rate, margin, min_qty, max_qty, name, platform FROM managed_services WHERE service_id=?", (state["sid"],), fetch=True)
     if not svc: return
     if qty < svc[4] or qty > svc[5]:
-        return bot.send_message(
-            m.chat.id,
-            f"🚫 <b>Quantity Out of Range!</b>\n"
-            f"Please enter a number between <code>{svc[4]:,}</code> (Minimum) and <code>{svc[5]:,}</code> (Maximum):",
-            parse_mode="HTML",
-            reply_markup=back_cancel_kb()
-        )
+        return bot.send_message(m.chat.id, f"🚫 Range: <code>{svc[4]:,}</code> — <code>{svc[5]:,}</code>", parse_mode="HTML", reply_markup=back_cancel_kb())
 
     cost = (qty / 1000.0) * (svc[2] * svc[3])
-    base_cost = (qty / 1000.0) * svc[2]
-    profit = cost - base_cost
-    
+    profit = cost - ((qty / 1000.0) * svc[2])
     u_bal = execute_db("SELECT balance FROM users WHERE user_id=?", (uid,), fetch=True)[0]
-    
-    if u_bal < cost: 
+    if u_bal < cost:
         user_states.pop(uid, None)
-        needed = cost - u_bal
-        return bot.send_message(
-            m.chat.id,
-            f"❌ <b>INSUFFICIENT WALLET BALANCE!</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 <b>Order Cost:</b> <code>₹{cost:.2f}</code>\n"
-            f"💳 <b>Your Wallet:</b> <code>₹{u_bal:.2f}</code>\n"
-            f"➕ <b>Need Extra:</b> <code>₹{needed:.2f}</code>\n\n"
-            f"💡 <i>Tap <b>'💳 Add Funds 💸'</b> below to top up your wallet!</i>",
-            parse_mode="HTML",
-            reply_markup=main_kb(uid)
-        )
+        return bot.send_message(m.chat.id, f"❌ Insufficient balance. Need <code>₹{cost - u_bal:.2f}</code> more.", parse_mode="HTML", reply_markup=main_kb(uid))
 
-    bot.send_message(m.chat.id, "⏳ <i>Connecting to server & dispatching your order...</i>", parse_mode="HTML")
-    api_res, prov_used = call_provider_api(svc[0], 'add', {'service': svc[1], 'link': state['link'], 'quantity': qty})
-    
-    if api_res and 'order' in api_res:
-        execute_db("UPDATE users SET balance=balance-?, total_spent=total_spent+? WHERE user_id=?", (cost, cost, uid))
-        execute_db("INSERT INTO orders (user_id, provider, api_order_id, service_id, quantity, cost, profit, auto_refill) VALUES (?,?,?,?,?,?,?,1)",
-                   (uid, prov_used, api_res['order'], state["sid"], qty, cost, profit))
-        bot.send_message(
-            m.chat.id,
-            f"✅ <b>ORDER SUCCESSFULLY DISPATCHED!</b> 🎉\n"
-            f"━━━━━━━━━━━━━━━━━━━\n"
-            f"🧾 <b>Order ID:</b> <code>{api_res['order']}</code>\n"
-            f"📌 <b>Service:</b> {html.escape(clean_service_name(svc[6], 35))}\n"
-            f"🔢 <b>Quantity:</b> <code>{qty:,}</code>\n"
-            f"💰 <b>Deducted:</b> <code>₹{cost:.2f}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━\n"
-            f"🔔 <i>You will receive a live automatic DM here as soon as your order completes!</i>",
-            parse_mode="HTML",
-            reply_markup=main_kb(uid)
-        )
+    execute_db("UPDATE users SET balance=balance-?, total_spent=total_spent+? WHERE user_id=?", (cost, cost, uid))
+    temp_id = execute_db(
+        """INSERT INTO pending_orders
+        (user_id, first_name, service_id, provider, provider_service_id, platform, service_name, link, quantity, cost, profit, status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,'PENDING')""",
+        (uid, m.from_user.first_name or "User", state["sid"], svc[0], svc[1], svc[7], svc[6], state["link"], qty, cost, profit),
+        return_id=True
+    )
 
-        # Forward anonymized live proof to @csplogs
-        send_proof_log(
-            f"🚀 <b>NEW ORDER DISPATCHED</b> ⚡\n"
-            f"━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>Buyer:</b> {mask_user(uid, m.from_user.first_name)}\n"
-            f"🌐 <b>Platform:</b> {html.escape(svc[7])}\n"
-            f"📦 <b>Service:</b> {html.escape(clean_service_name(svc[6], 32))}\n"
-            f"🔢 <b>Quantity:</b> <code>{qty:,}</code>\n"
-            f"💰 <b>Amount Paid:</b> <code>₹{cost:.2f}</code>\n"
-            f"🧾 <b>Order ID:</b> <code>#{api_res['order']}</code>\n"
-            f"🤖 <b>Order via:</b> @{bot.get_me().username}"
+    bot.send_message(
+        m.chat.id,
+        f"⏳ <b>ORDER QUEUED FOR ADMIN CONFIRMATION!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"🔖 <b>Temp Order ID:</b> <code>TEMP-{temp_id}</code>\n"
+        f"🌐 <b>Platform:</b> {html.escape(svc[7])}\n"
+        f"📌 <b>Service:</b> {html.escape(clean_service_name(svc[6], 38))}\n"
+        f"🔗 <b>Link:</b> <code>{html.escape(state['link'])}</code>\n"
+        f"🔢 <b>Quantity:</b> <code>{qty:,}</code>\n"
+        f"💰 <b>Amount Held:</b> <code>₹{cost:.2f}</code>\n"
+        f"ℹ️ <i>Will be dispatched to the panel as soon as Admin approves.</i>",
+        parse_mode="HTML", reply_markup=main_kb(uid), disable_web_page_preview=True
+    )
+
+    try:
+        kb = InlineKeyboardMarkup(row_width=2).add(
+            InlineKeyboardButton("✅ Approve", callback_data=f"pord_ap_{temp_id}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"pord_rj_{temp_id}")
         )
-    else:
-        err_detail = api_res.get('error', 'Server busy') if isinstance(api_res, dict) else 'Server busy'
         bot.send_message(
-            m.chat.id,
-            f"⚠️ <b>Order Not Placed (₹0 Deducted)!</b>\n"
-            f"Reason: <code>{html.escape(str(err_detail))}</code>\n\n"
-            f"🛡️ <i>Your wallet balance is untouched. Please check that your link is public and valid!</i>",
-            parse_mode="HTML",
-            reply_markup=main_kb(uid)
+            ADMIN_ID,
+            f"🆕 <b>PENDING ORDER TEMP-{temp_id}</b>\n👤 User: <code>{uid}</code> | {html.escape(svc[7])}\n📌 {html.escape(clean_service_name(svc[6], 35))}\n🔗 <code>{html.escape(state['link'])}</code>\n🔢 Qty: <code>{qty:,}</code> | 💰 ₹{cost:.2f}",
+            parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True
         )
+    except: pass
     user_states.pop(uid, None)
 
 # =======================================================================================
-# 10. BACKGROUND MONITOR: AUTO-REFUNDS, LIVE DMs & @CSPLOGS COMPLETION PROOFS
+# 10. BACKGROUND MONITORS: AUTO-REFUNDS, @CSPLOGS & GMAIL IMAP AUTO-DEPOSIT
 # =======================================================================================
 def auto_refill_and_status_monitor():
     while True:
@@ -1164,71 +1269,52 @@ def auto_refill_and_status_monitor():
                     db_id, prov, api_oid, old_status, uid, qty, sid, cost = o
                     res, _ = call_provider_api(prov, 'status', {'order': api_oid})
                     if res and 'status' in res:
-                        raw_status = str(res['status']).strip()
-                        new_status = raw_status.capitalize()
-
+                        new_status = str(res['status']).strip().capitalize()
                         if new_status != old_status:
                             svc = execute_db("SELECT name, platform FROM managed_services WHERE service_id=?", (sid,), fetch=True)
                             svc_name = svc[0] if svc else "SMM Service"
                             plat_name = svc[1] if svc else "Social Media"
-
-                            # 1. AUTOMATIC FULL REFUND ON CANCELED OR PARTIAL ORDERS
                             if new_status in ['Canceled', 'Cancelled', 'Partial']:
                                 execute_db("UPDATE orders SET status='Refunded', profit=0.0 WHERE db_id=?", (db_id,))
                                 if cost > 0:
                                     execute_db("UPDATE users SET balance = balance + ?, total_spent = MAX(0.0, total_spent - ?) WHERE user_id=?", (cost, cost, uid))
                                     execute_db("INSERT INTO transactions (user_id, amount, status) VALUES (?, ?, ?)", (uid, cost, f"AUTO_REFUND_#{api_oid}"))
-
-                                refund_msg = (
-                                    f"🛡️ <b>100% AUTOMATIC WALLET REFUND</b> 🔄\n"
-                                    f"━━━━━━━━━━━━━━━━━━━\n"
-                                    f"🧾 <b>Order ID:</b> <code>#{api_oid}</code>\n"
-                                    f"📌 <b>Service:</b> {html.escape(clean_service_name(svc_name, 35))}\n"
-                                    f"💰 <b>Refunded Amount:</b> <code>+₹{cost:.2f}</code> (Full Amount)\n"
-                                    f"━━━━━━━━━━━━━━━━━━━\n"
-                                    f"ℹ️ <b>Why did this happen?</b>\n"
-                                    f"The upstream delivery server experienced a temporary sync overload or link restriction. "
-                                    f"To protect your money, our automated safety system immediately returned <b>100% of your ₹{cost:.2f}</b> back to your wallet!\n\n"
-                                    f"🚀 <i>You can re-order anytime or try an alternative server from <b>🛒 Browse Services</b>!</i>"
-                                )
-                                try: bot.send_message(uid, refund_msg, parse_mode="HTML")
+                                try: bot.send_message(uid, f"🛡️ <b>AUTO REFUND</b> 🔄\n🧾 Order <code>#{api_oid}</code> | 💰 <code>+₹{cost:.2f}</code>", parse_mode="HTML")
                                 except: pass
-
-                            # 2. COMPLETED ORDER NOTIFICATION & @CSPLOGS PROOF
                             elif new_status == 'Completed':
                                 execute_db("UPDATE orders SET status='Completed' WHERE db_id=?", (db_id,))
-                                done_msg = (
-                                    f"✅ <b>ORDER COMPLETED SUCCESSFULLY!</b> 🎉\n"
-                                    f"━━━━━━━━━━━━━━━━━━━\n"
-                                    f"🧾 <b>Order ID:</b> <code>#{api_oid}</code>\n"
-                                    f"📦 <b>Service:</b> {html.escape(clean_service_name(svc_name, 35))}\n"
-                                    f"🔢 <b>Delivered:</b> <code>{qty:,}</code>\n"
-                                    f"🛡️ <b>Status:</b> <code>100% Completed</code>\n\n"
-                                    f"❤️ <i>Thank you for trusting Cheap SMM Panel!</i>"
-                                )
-                                try: bot.send_message(uid, done_msg, parse_mode="HTML")
+                                try: bot.send_message(uid, f"✅ <b>ORDER COMPLETED!</b> 🎉\n🧾 Order <code>#{api_oid}</code> | 🔢 <code>{qty:,}</code>", parse_mode="HTML")
                                 except: pass
-
                                 u_row = execute_db("SELECT first_name FROM users WHERE user_id=?", (uid,), fetch=True)
                                 fname = u_row[0] if u_row else "User"
                                 send_proof_log(
-                                    f"✅ <b>ORDER COMPLETED PROOF</b> 🎉\n"
-                                    f"━━━━━━━━━━━━━━━━━━━\n"
-                                    f"👤 <b>Client:</b> {mask_user(uid, fname)}\n"
-                                    f"🌐 <b>Platform:</b> {html.escape(plat_name)}\n"
-                                    f"📦 <b>Service:</b> {html.escape(clean_service_name(svc_name, 32))}\n"
-                                    f"🔢 <b>Delivered:</b> <code>{qty:,}</code>\n"
-                                    f"🧾 <b>Order ID:</b> <code>#{api_oid}</code>\n"
-                                    f"⚡ <b>Status:</b> <code>100% Delivered ✅</code>"
+                                    f"✅ <b>ORDER COMPLETED PROOF</b> 🎉\n👤 {mask_user(uid, fname)}\n🌐 {html.escape(plat_name)}\n📦 {html.escape(clean_service_name(svc_name, 32))}\n🔢 <code>{qty:,}</code>\n🧾 <code>#{api_oid}</code>"
                                 )
                             else:
                                 execute_db("UPDATE orders SET status=? WHERE db_id=?", (new_status, db_id))
         except Exception as e:
             logging.error(f"Monitor error: {e}")
-        time.sleep(180) # Checks every 3 minutes
+        time.sleep(180)
+
+def gmail_auto_deposit_monitor():
+    while True:
+        try:
+            if GMAIL_USER and GMAIL_APP_PASSWORD:
+                pending_tx = execute_db(
+                    "SELECT tx_id, user_id, amount, utr FROM transactions WHERE status='PENDING' AND utr IS NOT NULL AND utr != ''",
+                    fetch_all=True
+                ) or []
+                for tx_id, uid, amt, utr in pending_tx:
+                    matched_amt = scan_gmail_for_utr(utr, amt)
+                    if matched_amt is not None:
+                        credit_deposit(tx_id, uid, matched_amt, method="FamPay Email Auto", utr=utr)
+        except Exception as e:
+            logging.error(f"IMAP monitor error: {e}")
+        time.sleep(AUTO_DEPOSIT_POLL_SEC)
 
 if __name__ == '__main__':
     init_database()
+    reset_temp_order_sequence_if_empty()
     try:
         bot.remove_webhook()
         time.sleep(1)
@@ -1236,4 +1322,5 @@ if __name__ == '__main__':
         pass
     threading.Thread(target=lambda: bot.infinity_polling(skip_pending=True, timeout=60), daemon=True).start()
     threading.Thread(target=auto_refill_and_status_monitor, daemon=True).start()
+    threading.Thread(target=gmail_auto_deposit_monitor, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
