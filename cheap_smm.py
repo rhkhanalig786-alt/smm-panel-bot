@@ -30,7 +30,7 @@ from telebot.types import ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeybo
 # =======================================================================================
 logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
 
-BOT_TOKEN = os.environ.get('BOT_TOKEN', '8228287584:AAE7xlIjoouv7ra3d3wlQFc5mKoxCS66-GU')
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '8228287584:AAFSlAYXkYeF3YslrLUh1m4Rlof_187sQ-4')
 
 PROVIDERS = {
     "provider_primary": {
